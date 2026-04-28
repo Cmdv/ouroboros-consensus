@@ -252,9 +252,14 @@ copyToImmutableDBRunner ::
   GcSchedule m ->
   m Void
 copyToImmutableDBRunner cdb@CDB{..} ledgerDbTasksTrigger gcSchedule = do
+  -- This runner only fires after the initial chain selection has completed,
+  -- so the LedgerDB is guaranteed to be ready by the time we read it via
+  -- 'awaitLedgerDB'. Acquire it once at the top so subsequent flushes inside
+  -- the loop don't re-enter STM.
+  ldb <- atomically $ awaitLedgerDB cdb
   -- this first flush will persist the differences that come from the initial
   -- chain selection.
-  LedgerDB.tryFlush cdbLedgerDB
+  LedgerDB.tryFlush ldb
   forever copyAndTrigger
  where
   copyAndTrigger :: m ()
@@ -346,7 +351,7 @@ ledgerDbTaskWatcher ::
   ChainDbEnv m blk ->
   LedgerDbTasksTrigger m ->
   Watcher m LedgerDbTaskState (WithOrigin SlotNo)
-ledgerDbTaskWatcher cdb@CDB{..} (LedgerDbTasksTrigger varSt) =
+ledgerDbTaskWatcher cdb (LedgerDbTasksTrigger varSt) =
   Watcher
     { wFingerprint = ldbtsImmTip
     , wInitial = Nothing
@@ -358,7 +363,10 @@ ledgerDbTaskWatcher cdb@CDB{..} (LedgerDbTasksTrigger varSt) =
            , ldbtsPrevSnapshotTime = prevSnapTime
            } ->
             whenJust (withOriginToMaybe ldbtsImmTip) $ \slotNo -> do
-              LedgerDB.tryFlush cdbLedgerDB
+              -- This watcher only fires after the initial chain selection
+              -- has completed, so the LedgerDB is guaranteed to be ready.
+              ldb <- atomically $ awaitLedgerDB cdb
+              LedgerDB.tryFlush ldb
 
               now <- getMonotonicTime
               LedgerDB.SnapCounters
@@ -366,7 +374,7 @@ ledgerDbTaskWatcher cdb@CDB{..} (LedgerDbTasksTrigger varSt) =
                 , ntBlocksSinceLastSnap
                 } <-
                 LedgerDB.tryTakeSnapshot
-                  cdbLedgerDB
+                  ldb
                   (void $ copyToImmutableDB cdb)
                   ((,now) <$> prevSnapTime)
                   blocksSinceLast
@@ -378,7 +386,7 @@ ledgerDbTaskWatcher cdb@CDB{..} (LedgerDbTasksTrigger varSt) =
                   , ldbtsPrevSnapshotTime = prevSnapshotTime
                   }
 
-              LedgerDB.garbageCollect cdbLedgerDB slotNo
+              LedgerDB.garbageCollect ldb slotNo
     }
 
 {-------------------------------------------------------------------------------
